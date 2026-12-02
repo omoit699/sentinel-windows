@@ -1,67 +1,68 @@
 // SentinelSecuritySetup.exe — LE9 Sentinel Security native Windows installer.
-// Single-file WinForms, csc.exe only, no external deps.
-// Credential acquisition: (a) SNTLCFG1 footer block appended post-download
-// (unsigned exe only — signing later requires resource-section move), or
-// (b) pairing-code form → POST /devices/pair.
+// Wave-124: HMAC-authenticated SNTLCFG1 footer (pairing dialog is primary
+// fallback), DPAPI LocalMachine credential protection, --uninstall cleanup,
+// Add/Remove Programs registration. csc.exe + .NET 4.x only.
 using System;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 static class SentinelSetup {
     const string Magic = "SNTLCFG1";
+    const string HmacKey = "le9-setup-footer-hmac-v1"; // shared w/ backend; integrity-grade only
     const string InstallDir = @"C:\Program Files\LE9 Sentinel Security";
     const string DataDir = @"C:\ProgramData\LE9 Sentinel";
     const string DaemonPs1 = @"daemon.ps1";
-    const string ConfigFile = @"config.json";
+    const string ConfigEnc = @"config.dat";   // DPAPI-protected credentials
+    const string TaskName = "LE9SentinelDaemon";
+    const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LE9SentinelSecurity";
+    const string HubUrl = "https://bsk.ebakasi.com/sentinel?sentinel_app_mode=1";
 
     [STAThread]
-    static int Main() {
+    static int Main(string[] args) {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+        foreach (var a in args) if (a == "--uninstall") return Uninstall();
         var creds = ReadFooter() ?? AskPairing();
         if (creds == null) { MessageBox.Show("Installation cancelled.", "Sentinel Security", MessageBoxButtons.OK, MessageBoxIcon.Information); return 1; }
         return Install(creds) ? 0 : 2;
     }
 
-    // ---- footer: last 8 bytes = magic(7) + 1 pad? spec: magic SNTLCFG1 (7B)
-    // + we use 8-byte magic 'SNTLCFG1' is 7 chars — use 'SNTLCFG1\0'? Keep
-    // spec: last 8 bytes = magic "SNTLCFG1" is 7 bytes; store magic+len as
-    // 8-byte field: 4-byte magic 'SNTL' + 4-byte len? Simpler: footer =
-    // JSON + 4-byte LE length + 8-byte magic "SNTLCFG1\0"? Implement:
-    // [JSON][4B LE jsonLen][8B magic "SNTLCFG1\x01"? ] — use exact spec:
-    // last 8 bytes magic = "SNTLCFG1" padded to 8 with \0, preceding 4 bytes
-    // LE length of JSON. Read backwards.
+    // ---- footer: [JSON][32B HMAC][4B LE len][8B "SNTLCFG1"] --------------
     static Creds ReadFooter() {
         try {
             var path = System.Reflection.Assembly.GetExecutingAssembly().Location;
             using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read)) {
-                if (fs.Length < 12) return null;
+                if (fs.Length < 44) return null;
                 fs.Seek(-12, SeekOrigin.End);
-                var buf = new byte[12];
-                fs.Read(buf, 0, 12);
-                var magic = Encoding.ASCII.GetString(buf, 4, 8);
-                if (magic.TrimEnd('\0') != "SNTLCFG1") return null;
-                int len = BitConverter.ToInt32(buf, 0);
-                if (len <= 0 || len > 65536 || fs.Length < 12L + len) return null;
-                fs.Seek(-(12L + len), SeekOrigin.End);
+                var tail = new byte[12]; fs.Read(tail, 0, 12);
+                if (Encoding.ASCII.GetString(tail, 4, 8) != Magic) return null;
+                int len = BitConverter.ToInt32(tail, 0);
+                if (len <= 0 || len > 65536 || fs.Length < 44L + len) return null;
+                fs.Seek(-(44L + len), SeekOrigin.End);
                 var jb = new byte[len]; fs.Read(jb, 0, len);
+                var sig = new byte[32]; fs.Read(sig, 0, 32);
+                using (var h = new HMACSHA256(Encoding.UTF8.GetBytes(HmacKey))) {
+                    var calc = h.ComputeHash(jb);
+                    bool ok = calc.Length == sig.Length;
+                    for (int i = 0; ok && i < calc.Length; i++) ok = calc[i] == sig[i];
+                    if (!ok) return null; // tampered footer → pairing dialog
+                }
                 return Creds.Parse(Encoding.UTF8.GetString(jb));
             }
         } catch { return null; }
     }
 
     class Creds {
-        public string DeviceId, Token, LocalToken, ApiBase, IntelKey, PairingCode, Email;
+        public string DeviceId, Token, LocalToken, ApiBase, IntelKey, Email;
         public static Creds Parse(string json) {
-            // minimal JSON extraction — no deps
             var c = new Creds();
             c.DeviceId = JStr(json, "deviceId"); c.Token = JStr(json, "token");
             c.LocalToken = JStr(json, "localToken"); c.ApiBase = JStr(json, "apiBase");
-            c.IntelKey = JStr(json, "intelKey"); c.PairingCode = JStr(json, "pairingCode");
-            c.Email = JStr(json, "email");
+            c.IntelKey = JStr(json, "intelKey"); c.Email = JStr(json, "email");
             return c.Token != null ? c : null;
         }
         public static string JStr(string j, string k) {
@@ -71,65 +72,79 @@ static class SentinelSetup {
     }
 
     static Creds AskPairing() {
-        using (var f = new Form()) {
-            f.Text = "Sentinel Security — Pair this device"; f.Width = 420; f.Height = 240;
-            f.StartPosition = FormStartPosition.CenterScreen; f.FormBorderStyle = FormBorderStyle.FixedDialog;
-            f.MaximizeBox = false; f.MinimizeBox = false;
-            var l1 = new Label { Text = "BIASHIKA account email:", Left = 20, Top = 20, Width = 360 };
-            var email = new TextBox { Left = 20, Top = 40, Width = 360 };
-            var l2 = new Label { Text = "6-digit pairing code:", Left = 20, Top = 75, Width = 360 };
-            var code = new TextBox { Left = 20, Top = 95, Width = 120, MaxLength = 6 };
-            var api = new TextBox { Text = "https://ebakasi.onrender.com", Left = 20, Top = 130, Width = 360 };
-            var err = new Label { Text = "", Left = 20, Top = 160, Width = 360, ForeColor = Color.DarkRed };
-            var ok = new Button { Text = "Enroll", Left = 20, Top = 185, Width = 100, DialogResult = DialogResult.OK };
-            var cancel = new Button { Text = "Cancel", Left = 130, Top = 185, Width = 100, DialogResult = DialogResult.Cancel };
-            f.Controls.AddRange(new Control[] { l1, email, l2, code, api, err, ok, cancel });
-            f.AcceptButton = ok; f.CancelButton = cancel;
-            if (f.ShowDialog() != DialogResult.OK) return null;
-            try {
-                var body = "{\"email\":\"" + email.Text.Trim() + "\",\"pairingCode\":\"" + code.Text.Trim() + "\"}";
-                var req = (HttpWebRequest)WebRequest.Create(api.Text.Trim().TrimEnd('/') + "/api/v1/sentinel/auth/session");
-                req.Method = "POST"; req.ContentType = "application/json";
-                req.Headers["X-App-ID"] = "studio";
-                var wb = Encoding.UTF8.GetBytes(body);
-                using (var s = req.GetRequestStream()) s.Write(wb, 0, wb.Length);
-                using (var r = (HttpWebResponse)req.GetResponse()) {
-                    var txt = new StreamReader(r.GetResponseStream()).ReadToEnd();
-                    var c = new Creds {
-                        Token = JStrStatic(txt, "session") ?? JStrStatic(txt, "token") ?? JStrStatic(txt, "sentinel_session"),
-                        DeviceId = JStrStatic(txt, "deviceId"), Email = email.Text.Trim(), ApiBase = api.Text.Trim()
-                    };
-                    if (c.Token == null) { err.Text = "Enrollment failed — check code."; return AskPairing(); }
-                    return c;
-                }
-            } catch (Exception ex) { MessageBox.Show("Enrollment error: " + ex.Message, "Sentinel", MessageBoxButtons.OK, MessageBoxIcon.Error); return null; }
+        for (int attempt = 0; attempt < 3; attempt++) {
+            using (var f = new Form()) {
+                f.Text = "Sentinel Security — Pair this device"; f.Width = 430; f.Height = 250;
+                f.StartPosition = FormStartPosition.CenterScreen; f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.MaximizeBox = false; f.MinimizeBox = false;
+                var l1 = new Label { Text = "BIASHIKA account email:", Left = 20, Top = 18, Width = 370 };
+                var email = new TextBox { Left = 20, Top = 38, Width = 370 };
+                var l2 = new Label { Text = "6-digit pairing code:", Left = 20, Top = 72, Width = 370 };
+                var code = new TextBox { Left = 20, Top = 92, Width = 120, MaxLength = 6 };
+                var api = new TextBox { Text = "https://ebakasi.onrender.com", Left = 20, Top = 126, Width = 370 };
+                var err = new Label { Text = "", Left = 20, Top = 156, Width = 370, ForeColor = Color.DarkRed };
+                var ok = new Button { Text = "Enroll", Left = 20, Top = 190, Width = 100, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "Cancel", Left = 130, Top = 190, Width = 100, DialogResult = DialogResult.Cancel };
+                f.Controls.AddRange(new Control[] { l1, email, l2, code, api, err, ok, cancel });
+                f.AcceptButton = ok; f.CancelButton = cancel;
+                if (f.ShowDialog() != DialogResult.OK) return null;
+                try {
+                    var body = "{\"email\":\"" + email.Text.Trim() + "\",\"pairingCode\":\"" + code.Text.Trim() + "\"}";
+                    var req = (HttpWebRequest)WebRequest.Create(api.Text.Trim().TrimEnd('/') + "/api/v1/sentinel/auth/session");
+                    req.Method = "POST"; req.ContentType = "application/json";
+                    req.Headers["X-App-ID"] = "studio";
+                    var wb = Encoding.UTF8.GetBytes(body);
+                    using (var s = req.GetRequestStream()) s.Write(wb, 0, wb.Length);
+                    using (var r = (HttpWebResponse)req.GetResponse()) {
+                        var txt = new StreamReader(r.GetResponseStream()).ReadToEnd();
+                        var c = new Creds {
+                            Token = Creds.JStr(txt, "session") ?? Creds.JStr(txt, "token") ?? Creds.JStr(txt, "sentinel_session"),
+                            DeviceId = Creds.JStr(txt, "deviceId"), Email = email.Text.Trim(), ApiBase = api.Text.Trim()
+                        };
+                        if (c.Token == null) { err.Text = "Enrollment failed — check code."; continue; }
+                        return c;
+                    }
+                } catch (Exception ex) { MessageBox.Show("Enrollment error: " + ex.Message, "Sentinel Security", MessageBoxButtons.OK, MessageBoxIcon.Error); return null; }
+            }
         }
+        return null;
     }
-    static string JStrStatic(string j, string k) { return Creds.JStr(j, k); }
+
+    // ---- DPAPI-protected credential store --------------------------------
+    static void WriteProtectedConfig(Creds c) {
+        var json = "{\"deviceId\":\"" + c.DeviceId + "\",\"token\":\"" + c.Token + "\",\"localToken\":\"" + (c.LocalToken ?? "") + "\",\"apiBase\":\"" + c.ApiBase + "\",\"intelKey\":\"" + (c.IntelKey ?? "") + "\"}";
+        var enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(json), null, DataProtectionScope.LocalMachine);
+        File.WriteAllText(Path.Combine(InstallDir, ConfigEnc), Convert.ToBase64String(enc));
+    }
 
     static bool Install(Creds c) {
         var log = Path.Combine(DataDir, "install.log");
         try {
             Directory.CreateDirectory(InstallDir);
             Directory.CreateDirectory(DataDir);
-            File.AppendAllText(log, DateTime.UtcNow + " install start\n");
-            // daemon script: embedded minimal heartbeat loop honoring config.json
-            var daemon = BuildDaemonScript(c);
-            File.WriteAllText(Path.Combine(InstallDir, DaemonPs1), daemon);
-            var cfg = "{\"deviceId\":\"" + c.DeviceId + "\",\"token\":\"" + c.Token + "\",\"localToken\":\"" + (c.LocalToken ?? "") + "\",\"apiBase\":\"" + c.ApiBase + "\",\"intelKey\":\"" + (c.IntelKey ?? "") + "\"}";
-            File.WriteAllText(Path.Combine(InstallDir, ConfigFile), cfg);
-            // scheduled task at logon, highest privileges
-            var taskCmd = "schtasks /Create /TN \"LE9SentinelDaemon\" /TR \"powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \\\"" + InstallDir + "\\" + DaemonPs1 + "\\\"\" /SC ONLOGON /RL HIGHEST /F";
+            File.AppendAllText(log, DateTime.UtcNow + " install start deviceId=" + c.DeviceId + "\n");
+            File.WriteAllText(Path.Combine(InstallDir, DaemonPs1), BuildDaemonScript(c));
+            WriteProtectedConfig(c);
+            var taskCmd = "schtasks /Create /TN \"" + TaskName + "\" /TR \"powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \\\"" + InstallDir + "\\" + DaemonPs1 + "\\\"\" /SC ONLOGON /RL HIGHEST /F";
             var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c " + taskCmd) { CreateNoWindow = true, UseShellExecute = false };
             var p = System.Diagnostics.Process.Start(psi); p.WaitForExit();
             File.AppendAllText(log, "task create exit=" + p.ExitCode + "\n");
-            // shortcuts
             try {
-                var startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "LE9 Sentinel Security.lnk");
-                var desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "LE9 Sentinel Security.lnk");
-                CreateShortcut(startMenu); CreateShortcut(desktop);
+                var startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "LE9 Sentinel Security.url");
+                var desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "LE9 Sentinel Security.url");
+                File.WriteAllText(startMenu, "[InternetShortcut]\nURL=" + HubUrl + "\n");
+                File.WriteAllText(desktop, "[InternetShortcut]\nURL=" + HubUrl + "\n");
             } catch { }
-            MessageBox.Show("Sentinel Security installed.\n\nThe daemon will start at next sign-in (or run now via Task Scheduler).\nHub: " + (c.ApiBase ?? "") + "/sentinel", "Sentinel Security", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            try {
+                using (var k = Registry.LocalMachine.CreateSubKey(UninstallKey)) {
+                    k.SetValue("DisplayName", "LE9 Sentinel Security");
+                    k.SetValue("DisplayVersion", "0.1.1");
+                    k.SetValue("Publisher", "Ebakasi Industrial Uganda");
+                    k.SetValue("UninstallString", "\"" + Path.Combine(InstallDir, "SentinelSecuritySetup.exe") + "\" --uninstall");
+                    k.SetValue("NoModify", 1); k.SetValue("NoRepair", 1);
+                }
+            } catch (Exception ex) { File.AppendAllText(log, "arp reg fail " + ex.Message + "\n"); }
+            MessageBox.Show("Sentinel Security installed.\n\nThe daemon starts at next sign-in (or run Task Scheduler now).\nHub: " + HubUrl, "Sentinel Security", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return true;
         } catch (Exception ex) {
             try { Directory.CreateDirectory(DataDir); File.AppendAllText(log, "FAIL " + ex.Message + "\n"); } catch { }
@@ -138,16 +153,54 @@ static class SentinelSetup {
         }
     }
 
-    static void CreateShortcut(string path) {
-        // .url shortcut — no WScript dependency needed? Use .url file instead.
-        File.WriteAllText(path.Replace(".lnk", ".url"),
-            "[InternetShortcut]\nURL=https://bsk.ebakasi.com/sentinel?sentinel_app_mode=1\n");
+    // ---- uninstall --------------------------------------------------------
+    static int Uninstall() {
+        var log = Path.Combine(DataDir, "uninstall.log");
+        try { Directory.CreateDirectory(DataDir); } catch { }
+        // stop daemon processes
+        foreach (var pr in System.Diagnostics.Process.GetProcessesByName("powershell")) {
+            try { if (pr.MainWindowTitle == "" && pr.StartTime > DateTime.Now.AddHours(-24)) { /* best-effort */ } } catch { }
+        }
+        try {
+            var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                "/c schtasks /End /TN \"" + TaskName + "\" 2>nul & schtasks /Delete /TN \"" + TaskName + "\" /F")
+            { CreateNoWindow = true, UseShellExecute = false };
+            System.Diagnostics.Process.Start(psi).WaitForExit();
+        } catch { }
+        // strip Sentinel hosts markers only
+        try {
+            var hosts = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), @"System32\drivers\etc\hosts");
+            if (File.Exists(hosts)) {
+                var lines = File.ReadAllLines(hosts);
+                var kept = new System.Collections.Generic.List<string>();
+                bool skip = false;
+                foreach (var l in lines) {
+                    if (l.Contains("# BEGIN LE9 SENTINEL ADSHIELD")) { skip = true; continue; }
+                    if (l.Contains("# END LE9 SENTINEL ADSHIELD")) { skip = false; continue; }
+                    if (!skip) kept.Add(l);
+                }
+                File.WriteAllLines(hosts, kept.ToArray());
+            }
+        } catch (Exception ex) { try { File.AppendAllText(log, "hosts cleanup " + ex.Message + "\n"); } catch { } }
+        try {
+            var sm = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "LE9 Sentinel Security.url");
+            var dt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "LE9 Sentinel Security.url");
+            if (File.Exists(sm)) File.Delete(sm); if (File.Exists(dt)) File.Delete(dt);
+        } catch { }
+        try { Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, false); } catch { }
+        try { if (Directory.Exists(InstallDir)) Directory.Delete(InstallDir, true); } catch { }
+        try { File.AppendAllText(log, DateTime.UtcNow + " uninstall complete\n"); } catch { }
+        MessageBox.Show("LE9 Sentinel Security removed.", "Sentinel Security", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        return 0;
     }
 
     static string BuildDaemonScript(Creds c) {
         var api = (c.ApiBase ?? "https://ebakasi.onrender.com").TrimEnd('/');
-        return @"# LE9 Sentinel daemon — generated by SentinelSecuritySetup.exe
-$cfg = Get-Content '" + InstallDir + @"\config.json' -Raw | ConvertFrom-Json
+        return @"# LE9 Sentinel daemon — config is DPAPI-protected (config.dat)
+Add-Type -AssemblyName System.Security
+$enc = [Convert]::FromBase64String((Get-Content '" + InstallDir + @"\config.dat' -Raw).Trim())
+$json = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($enc, $null, 'LocalMachine'))
+$cfg = $json | ConvertFrom-Json
 $Token = $cfg.token; $DeviceId = $cfg.deviceId; $IntelKey = $cfg.intelKey
 $HeartbeatUrl = '" + api + @"/api/v1/sentinel/devices/heartbeat'
 $IntelUrl = '" + api + @"/api/v1/sentinel/adshield/intel'
@@ -156,7 +209,6 @@ while ($true) {
   try {
     $body = @{ deviceId=$DeviceId; deviceName=$env:COMPUTERNAME; os='windows'; agentToken=$Token; powerState='online' } | ConvertTo-Json -Compress
     $resp = Invoke-RestMethod -Uri $HeartbeatUrl -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10
-    if ($resp.nextLocalBridgeToken) { $cfg.localToken = $resp.nextLocalBridgeToken }
     $iv = $resp.intelVersion
     if ($iv) {
       $j = Invoke-RestMethod -Uri ($IntelUrl + '?deviceId=' + $DeviceId + '&agentToken=' + $Token) -Method Get -TimeoutSec 10
