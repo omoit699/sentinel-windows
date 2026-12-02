@@ -148,7 +148,7 @@ static class SentinelSetup {
             try {
                 using (var k = Registry.LocalMachine.CreateSubKey(UninstallKey)) {
                     k.SetValue("DisplayName", "LE9 Sentinel Security");
-                    k.SetValue("DisplayVersion", "0.2.0");
+                    k.SetValue("DisplayVersion", "0.1.2");
                     k.SetValue("Publisher", "Ebakasi Industrial Uganda");
                     k.SetValue("UninstallString", "\"" + Path.Combine(InstallDir, "SentinelSecuritySetup.exe") + "\" --uninstall");
                     k.SetValue("NoModify", 1); k.SetValue("NoRepair", 1);
@@ -230,6 +230,27 @@ while ($true) {
         if ($calc -eq $j.canonSig) {
           $j | ConvertTo-Json -Depth 6 | Set-Content ($StateDir + '\intel.json.tmp') -Encoding UTF8
           Move-Item -Force ($StateDir + '\intel.json.tmp') ($StateDir + '\intel.json')
+          # Wave-125: hosts-file DNS enforcement — marked block only,
+          # user entries preserved, flushdns after write.
+          $doms = @($j.entries | ForEach-Object { $_.domain } | Sort-Object -Unique)
+          $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+          try {
+            $hl = @(Get-Content $hosts -ErrorAction Stop)
+            $out = New-Object System.Collections.Generic.List[string]
+            $skip = $false
+            foreach ($l in $hl) {
+              if ($l -match '# BEGIN LE9 SENTINEL ADSHIELD') { $skip = $true; continue }
+              if ($l -match '# END LE9 SENTINEL ADSHIELD') { $skip = $false; continue }
+              if (-not $skip) { $out.Add($l) }
+            }
+            if ($doms.Count -gt 0) {
+              $out.Add('# BEGIN LE9 SENTINEL ADSHIELD')
+              foreach ($d in $doms) { $out.Add('0.0.0.0 ' + $d) }
+              $out.Add('# END LE9 SENTINEL ADSHIELD')
+            }
+            [IO.File]::WriteAllLines($hosts, $out)
+            ipconfig /flushdns | Out-Null
+          } catch { Add-Content ($StateDir + '\spool.jsonl') '{""event"":""hosts-write-fail""}' }
         } else { Add-Content ($StateDir + '\spool.jsonl') '{""event"":""intel-verify-fail""}' }
       }
     }
