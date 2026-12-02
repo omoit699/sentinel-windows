@@ -18,3 +18,16 @@
   `%ProgramData%\LE9 Sentinel\uninstall.log`.
 - **Signing**: UNSIGNED — SmartScreen warning expected. Authenticode cert
   procurement is the documented blocker; footer scheme is unsigned-exe-only.
+
+## Wave-124b trust model
+
+- **Pairing-primary**: even with a valid footer, the installer shows a
+  user-visible "device ready — confirm" dialog; footer only pre-fills.
+  `--quiet` arg or footer `"autoProvision":true` bypasses for MDM/trusted
+  channels only.
+- **DPAPI CurrentUser scope**: `config.dat` is `ProtectedData` CurrentUser —
+  protects against other users and offline disk reads, NOT against code
+  running as the same user or an admin. Documented limitation.
+- **Uninstall**: `--uninstall`/`/uninstall` or Add/Remove Programs entry —
+  deletes task, both install + ProgramData dirs, hosts markers, shortcuts,
+  ARP key; logs to install.log.

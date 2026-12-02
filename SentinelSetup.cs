@@ -25,8 +25,18 @@ static class SentinelSetup {
     [STAThread]
     static int Main(string[] args) {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-        foreach (var a in args) if (a == "--uninstall") return Uninstall();
-        var creds = ReadFooter() ?? AskPairing();
+        bool quiet = false;
+        foreach (var a in args) { if (a == "--uninstall" || a == "/uninstall") return Uninstall(); if (a == "--quiet") quiet = true; }
+        var creds = ReadFooter();
+        // Pairing-primary: footer pre-fills silently but a user-visible
+        // confirm is the integrity check (footer bytes are unauthenticated).
+        // MDM/quiet flows may auto-provision via --quiet or autoProvision:true.
+        if (creds != null && !quiet && !creds.AutoProvision) {
+            var dev = creds.DeviceId ?? "this device";
+            var dlg = MessageBox.Show("Sentinel Security is ready to protect " + dev + ".\n\nInstall now? (No = pair manually)", "Sentinel Security", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (dlg == DialogResult.No) creds = null;
+        }
+        if (creds == null) creds = AskPairing();
         if (creds == null) { MessageBox.Show("Installation cancelled.", "Sentinel Security", MessageBoxButtons.OK, MessageBoxIcon.Information); return 1; }
         return Install(creds) ? 0 : 2;
     }
@@ -57,12 +67,12 @@ static class SentinelSetup {
     }
 
     class Creds {
-        public string DeviceId, Token, LocalToken, ApiBase, IntelKey, Email;
+        public string DeviceId, Token, LocalToken, ApiBase, IntelKey, Email; public bool AutoProvision;
         public static Creds Parse(string json) {
             var c = new Creds();
             c.DeviceId = JStr(json, "deviceId"); c.Token = JStr(json, "token");
             c.LocalToken = JStr(json, "localToken"); c.ApiBase = JStr(json, "apiBase");
-            c.IntelKey = JStr(json, "intelKey"); c.Email = JStr(json, "email");
+            c.IntelKey = JStr(json, "intelKey"); c.Email = JStr(json, "email"); c.AutoProvision = json.Contains("\"autoProvision\":true");
             return c.Token != null ? c : null;
         }
         public static string JStr(string j, string k) {
@@ -113,7 +123,7 @@ static class SentinelSetup {
     // ---- DPAPI-protected credential store --------------------------------
     static void WriteProtectedConfig(Creds c) {
         var json = "{\"deviceId\":\"" + c.DeviceId + "\",\"token\":\"" + c.Token + "\",\"localToken\":\"" + (c.LocalToken ?? "") + "\",\"apiBase\":\"" + c.ApiBase + "\",\"intelKey\":\"" + (c.IntelKey ?? "") + "\"}";
-        var enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(json), null, DataProtectionScope.LocalMachine);
+        var enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(json), null, DataProtectionScope.CurrentUser);
         File.WriteAllText(Path.Combine(InstallDir, ConfigEnc), Convert.ToBase64String(enc));
     }
 
@@ -138,7 +148,7 @@ static class SentinelSetup {
             try {
                 using (var k = Registry.LocalMachine.CreateSubKey(UninstallKey)) {
                     k.SetValue("DisplayName", "LE9 Sentinel Security");
-                    k.SetValue("DisplayVersion", "0.1.1");
+                    k.SetValue("DisplayVersion", "0.2.0");
                     k.SetValue("Publisher", "Ebakasi Industrial Uganda");
                     k.SetValue("UninstallString", "\"" + Path.Combine(InstallDir, "SentinelSecuritySetup.exe") + "\" --uninstall");
                     k.SetValue("NoModify", 1); k.SetValue("NoRepair", 1);
@@ -189,6 +199,7 @@ static class SentinelSetup {
         } catch { }
         try { Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, false); } catch { }
         try { if (Directory.Exists(InstallDir)) Directory.Delete(InstallDir, true); } catch { }
+        try { if (Directory.Exists(DataDir)) Directory.Delete(DataDir, true); } catch { }
         try { File.AppendAllText(log, DateTime.UtcNow + " uninstall complete\n"); } catch { }
         MessageBox.Show("LE9 Sentinel Security removed.", "Sentinel Security", MessageBoxButtons.OK, MessageBoxIcon.Information);
         return 0;
@@ -199,7 +210,7 @@ static class SentinelSetup {
         return @"# LE9 Sentinel daemon — config is DPAPI-protected (config.dat)
 Add-Type -AssemblyName System.Security
 $enc = [Convert]::FromBase64String((Get-Content '" + InstallDir + @"\config.dat' -Raw).Trim())
-$json = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($enc, $null, 'LocalMachine'))
+$json = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($enc, $null, 'CurrentUser'))
 $cfg = $json | ConvertFrom-Json
 $Token = $cfg.token; $DeviceId = $cfg.deviceId; $IntelKey = $cfg.intelKey
 $HeartbeatUrl = '" + api + @"/api/v1/sentinel/devices/heartbeat'
