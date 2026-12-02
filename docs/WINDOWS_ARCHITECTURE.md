@@ -31,3 +31,13 @@
 - **Uninstall**: `--uninstall`/`/uninstall` or Add/Remove Programs entry —
   deletes task, both install + ProgramData dirs, hosts markers, shortcuts,
   ARP key; logs to install.log.
+
+## Wave-125 (v0.1.2) — AdShield hosts enforcement
+
+The embedded `daemon.ps1` now performs real DNS enforcement: after each
+`canonSig`-verified intel sync it rewrites `%SystemRoot%\System32\drivers\etc\hosts`
+exclusively inside `# BEGIN LE9 SENTINEL ADSHIELD` / `# END LE9 SENTINEL
+ADSHIELD` markers (`0.0.0.0 <domain>`), preserves all user entries outside
+the markers, removes the block when the verified domain list is empty, and
+runs `ipconfig /flushdns`. Marker strings match `--uninstall` 1:1.
+`hosts-write-fail` is spooled; last-good `intel.json` is retained offline.
