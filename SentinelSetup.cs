@@ -67,12 +67,12 @@ static class SentinelSetup {
     }
 
     class Creds {
-        public string DeviceId, Token, LocalToken, ApiBase, IntelKey, Email; public bool AutoProvision;
+        public string DeviceId, Token, LocalToken, ApiBase, IntelKey, IntelPubKey, Email; public bool AutoProvision;
         public static Creds Parse(string json) {
             var c = new Creds();
             c.DeviceId = JStr(json, "deviceId"); c.Token = JStr(json, "token");
             c.LocalToken = JStr(json, "localToken"); c.ApiBase = JStr(json, "apiBase");
-            c.IntelKey = JStr(json, "intelKey"); c.Email = JStr(json, "email"); c.AutoProvision = json.Contains("\"autoProvision\":true");
+            c.IntelKey = JStr(json, "intelKey"); c.IntelPubKey = JStr(json, "intelPubKey"); c.Email = JStr(json, "email"); c.AutoProvision = json.Contains("\"autoProvision\":true");
             return c.Token != null ? c : null;
         }
         public static string JStr(string j, string k) {
@@ -122,7 +122,7 @@ static class SentinelSetup {
 
     // ---- DPAPI-protected credential store --------------------------------
     static void WriteProtectedConfig(Creds c) {
-        var json = "{\"deviceId\":\"" + c.DeviceId + "\",\"token\":\"" + c.Token + "\",\"localToken\":\"" + (c.LocalToken ?? "") + "\",\"apiBase\":\"" + c.ApiBase + "\",\"intelKey\":\"" + (c.IntelKey ?? "") + "\"}";
+        var json = "{\"deviceId\":\"" + c.DeviceId + "\",\"token\":\"" + c.Token + "\",\"localToken\":\"" + (c.LocalToken ?? "") + "\",\"apiBase\":\"" + c.ApiBase + "\",\"intelKey\":\"" + (c.IntelKey ?? "") + "\",\"intelPubKey\":\"" + (c.IntelPubKey ?? "") + "\"}";
         var enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(json), null, DataProtectionScope.CurrentUser);
         File.WriteAllText(Path.Combine(InstallDir, ConfigEnc), Convert.ToBase64String(enc));
     }
@@ -212,7 +212,7 @@ Add-Type -AssemblyName System.Security
 $enc = [Convert]::FromBase64String((Get-Content '" + InstallDir + @"\config.dat' -Raw).Trim())
 $json = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($enc, $null, 'CurrentUser'))
 $cfg = $json | ConvertFrom-Json
-$Token = $cfg.token; $DeviceId = $cfg.deviceId; $IntelKey = $cfg.intelKey
+$Token = $cfg.token; $DeviceId = $cfg.deviceId; $IntelKey = $cfg.intelKey; $IntelPubKey = $cfg.intelPubKey
 $HeartbeatUrl = '" + api + @"/api/v1/sentinel/devices/heartbeat'
 $IntelUrl = '" + api + @"/api/v1/sentinel/adshield/intel'
 $StateDir = '" + DataDir + @"'
@@ -223,11 +223,30 @@ while ($true) {
     $iv = $resp.intelVersion
     if ($iv) {
       $j = Invoke-RestMethod -Uri ($IntelUrl + '?deviceId=' + $DeviceId + '&agentToken=' + $Token) -Method Get -TimeoutSec 10
-      if ($j.canonSig) {
-        $canon = (($j.entries | ForEach-Object { $_.domain + '|' + $_.category } | Sort-Object) -join [char]10)
+      $canon = (($j.entries | ForEach-Object { $_.domain + '|' + $_.category } | Sort-Object) -join [char]10)
+      # Wave-138: prefer Ed25519 (canonSigEd25519 + embedded intelPubKey)
+      # during the asymmetric rollover; HMAC canonSig is the fallback.
+      # .NET Framework lacks Ed25519 — verify via openssl.exe when present.
+      $verified = $false
+      if ($j.canonSigEd25519 -and $IntelPubKey) {
+        $ossl = Get-Command openssl.exe -ErrorAction SilentlyContinue
+        if ($ossl) {
+          try {
+            $enc8 = New-Object Text.UTF8Encoding $false
+            [IO.File]::WriteAllText(($StateDir + '\intel.pub'), ($IntelPubKey.TrimEnd() + [char]10), $enc8)
+            [IO.File]::WriteAllText(($StateDir + '\canon.tmp'), $canon, $enc8)
+            [IO.File]::WriteAllBytes(($StateDir + '\canon.sig'), [Convert]::FromBase64String($j.canonSigEd25519))
+            & openssl.exe pkeyutl -verify -pubin -inkey ($StateDir + '\intel.pub') -rawin -in ($StateDir + '\canon.tmp') -sigfile ($StateDir + '\canon.sig') 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $verified = $true }
+          } catch { }
+        }
+      }
+      if (-not $verified -and $j.canonSig) {
         $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,[Text.Encoding]::UTF8.GetBytes($IntelKey))
         $calc = ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($canon)) | ForEach-Object { $_.ToString('x2') }) -join ''
-        if ($calc -eq $j.canonSig) {
+        if ($calc -eq $j.canonSig) { $verified = $true }
+      }
+      if ($verified) {
           $j | ConvertTo-Json -Depth 6 | Set-Content ($StateDir + '\intel.json.tmp') -Encoding UTF8
           Move-Item -Force ($StateDir + '\intel.json.tmp') ($StateDir + '\intel.json')
           # Wave-125: hosts-file DNS enforcement — marked block only,
@@ -252,7 +271,6 @@ while ($true) {
             ipconfig /flushdns | Out-Null
           } catch { Add-Content ($StateDir + '\spool.jsonl') '{""event"":""hosts-write-fail""}' }
         } else { Add-Content ($StateDir + '\spool.jsonl') '{""event"":""intel-verify-fail""}' }
-      }
     }
   } catch { Add-Content ($StateDir + '\spool.jsonl') ('{""ts"":""' + (Get-Date).ToUniversalTime().ToString('o') + '""}') }
   Start-Sleep -Seconds 60
