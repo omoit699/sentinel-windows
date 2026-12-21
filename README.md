@@ -11,7 +11,7 @@
 `sentinel-windows` is the native Windows endpoint of **LE9 Sentinel Security**, the endpoint-defense division of the BIASHIKA Business OS. It delivers a zero-dependency Windows installer that:
 
 - Elevates via a real UAC prompt (`requireAdministrator` manifest).
-- Acquires device credentials through **two enrollment paths** (HMAC-authenticated PE trailer for pre-provisioned/MDM flows, or an interactive 6-digit pairing dialog for standalone users).
+- Acquires device credentials through a PE-footer prefill requiring explicit local confirmation, or an interactive 6-digit pairing dialog. The embedded HMAC key is not a trust anchor; unattended footer provisioning is not supported.
 - Stores credentials under **DPAPI** protection — no plaintext secrets on disk.
 - Registers a **Scheduled Task** that runs a 60-second heartbeat daemon.
 - Enforces **AdShield DNS-level blocking** system-wide via the Windows `hosts` file.
@@ -30,7 +30,7 @@ graph TD
     U["User / MDM"] -->|"download"| BE["Backend /agents/installer?os=windows"]
     BE -->|"PE + SNTLCFG1 footer"| EXE["SentinelSecuritySetup.exe"]
     EXE -->|"UAC requireAdministrator"| ELEV["Elevated Process"]
-    ELEV -->|"footer HMAC verify OR pairing dialog"| CREDS["Device Credentials"]
+    ELEV -->|"footer prefill + mandatory user confirmation OR pairing dialog"| CREDS["Device Credentials"]
     CREDS -->|"DPAPI CurrentUser"| VAULT["config.dat (protected)"]
     ELEV -->|"schtasks ONLOGON /RL HIGHEST"| TASK["LE9SentinelDaemon Task"]
     TASK --> DAEMON["daemon.ps1 heartbeat loop"]
@@ -52,7 +52,7 @@ sequenceDiagram
     participant API as Sentinel Backend
     U->>EXE: run (double-click / MDM)
     EXE->>EXE: UAC elevation
-    EXE->>EXE: verify SNTLCFG1 footer HMAC or show pairing dialog
+    EXE->>EXE: validate footer prefill and require local confirmation, or show pairing dialog
     EXE->>DP: ProtectedData.Protect(config) → config.dat
     EXE->>T: register LE9SentinelDaemon (ONLOGON, HIGHEST)
     T->>D: start daemon.ps1
@@ -70,7 +70,7 @@ sequenceDiagram
 
 ## 3. Dual Enrollment & Zero-Secret Security Model
 
-### Path A — Pre-Provisioned / Web Download (HMAC footer)
+### Path A — Web Download (footer prefill; user confirmation required)
 
 The backend appends a credential trailer to the unsigned PE:
 
@@ -80,12 +80,12 @@ The backend appends a credential trailer to the unsigned PE:
 
 - JSON fields: `deviceId`, `token` (`agt_…`), `localToken`, `apiBase`, `intelKey`.
 - HMAC key: `SENTINEL_SETUP_HMAC_KEY` env on the backend; embedded constant `le9-setup-footer-hmac-v1` in the exe — **integrity-grade obfuscation, not secrecy**.
-- Footer bytes are **unauthenticated by design**: even with a valid signature the installer shows a *"device ready — confirm"* dialog. `--quiet` or footer `"autoProvision":true` bypasses for trusted MDM channels only.
+- The HMAC key is embedded in the installer and therefore **cannot authenticate the publisher or protect against a determined attacker**. The footer is treated only as a convenience prefill. A local user confirmation is mandatory for every install; `--quiet` and `autoProvision:true` cannot bypass it. Do not use this path for unattended MDM provisioning.
 - See [`docs/FOOTER_FORMAT.md`](docs/FOOTER_FORMAT.md).
 
 ### Path B — Interactive Standalone (zero-secret)
 
-6-digit pairing dialog → `POST /api/v1/sentinel/auth/session` with `{email, pairingCode}` (3 attempts). Codes are minted user-scoped via `POST /devices/pair` (5/hour rate limit). No secrets ever travel inside the exe.
+6-digit pairing dialog → `POST /api/v1/sentinel/auth/session` with `{email, pairingCode}` (3 attempts). The API URL is restricted to the official HTTPS Sentinel hosts to prevent credential submission to an arbitrary endpoint. Codes are minted user-scoped via `POST /devices/pair` (5/hour rate limit). No secrets ever travel inside the exe.
 
 ---
 
@@ -130,8 +130,8 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 
 ### Install
 
-- Interactive: run exe → UAC **Yes** → (footer confirm or pairing dialog) → done.
-- MDM/quiet: `SentinelSecuritySetup.exe --quiet` with footer-signed exe.
+- Interactive: run exe → UAC **Yes** → mandatory footer confirmation or pairing dialog. Installation is reported successful only if Task Scheduler confirms task creation.
+- Unattended MDM provisioning is disabled until a publisher-verifiable asymmetric signing design is implemented.
 - Registers `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LE9SentinelSecurity` (Add/Remove Programs, Publisher "Ebakasi Industrial Uganda").
 
 ### Logs & troubleshooting
@@ -157,6 +157,6 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 ## 9. Honest Status
 
 - ✅ Compiles clean (csc.exe, .NET 4.x, zero deps).
-- ✅ Footer HMAC + PE-preservation round-trip verified by backend Jest (real bytes).
+- ✅ Legacy footer parsing/PE-preservation round-trip has backend Jest coverage; embedded HMAC is only corruption detection, not publisher authentication.
 - ⚠️ **Unsigned** — SmartScreen warning; Authenticode cert procurement is the documented blocker. Do not claim publisher verification.
 - ⚠️ Interactive install/UAC/service lifecycle verified by code review + compile only — physical acceptance pending.

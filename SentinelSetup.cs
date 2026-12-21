@@ -25,13 +25,12 @@ static class SentinelSetup {
     [STAThread]
     static int Main(string[] args) {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-        bool quiet = false;
-        foreach (var a in args) { if (a == "--uninstall" || a == "/uninstall") return Uninstall(); if (a == "--quiet") quiet = true; }
+        foreach (var a in args) { if (a == "--uninstall" || a == "/uninstall") return Uninstall(); }
         var creds = ReadFooter();
-        // Pairing-primary: footer pre-fills silently but a user-visible
-        // confirm is the integrity check (footer bytes are unauthenticated).
-        // MDM/quiet flows may auto-provision via --quiet or autoProvision:true.
-        if (creds != null && !quiet && !creds.AutoProvision) {
+        // Footer HMAC uses an embedded key and is not an authenticity
+        // boundary. Never allow --quiet or autoProvision metadata to bypass
+        // the local user's confirmation before installing footer credentials.
+        if (creds != null) {
             var dev = creds.DeviceId ?? "this device";
             var dlg = MessageBox.Show("Sentinel Security is ready to protect " + dev + ".\n\nInstall now? (No = pair manually)", "Sentinel Security", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (dlg == DialogResult.No) creds = null;
@@ -39,6 +38,44 @@ static class SentinelSetup {
         if (creds == null) creds = AskPairing();
         if (creds == null) { MessageBox.Show("Installation cancelled.", "Sentinel Security", MessageBoxButtons.OK, MessageBoxIcon.Information); return 1; }
         return Install(creds) ? 0 : 2;
+    }
+
+
+    // Restrict credential submission to the documented BIASHIKA Sentinel API
+    // hosts. An arbitrary URL here would disclose the user's email and pairing
+    // code to an attacker-controlled endpoint.
+    static string ValidateApiBase(string raw) {
+        Uri uri;
+        if (!Uri.TryCreate((raw ?? "").Trim(), UriKind.Absolute, out uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort ||
+            !String.IsNullOrEmpty(uri.UserInfo) || !String.IsNullOrEmpty(uri.Query) ||
+            !String.IsNullOrEmpty(uri.Fragment) ||
+            (uri.AbsolutePath != "/" && uri.AbsolutePath != "") ||
+            (uri.Host != "ebakasi.onrender.com" && uri.Host != "api.ebakasi.app")) {
+            throw new InvalidOperationException("Use the official HTTPS Sentinel API address.");
+        }
+        return uri.GetLeftPart(UriPartial.Authority).TrimEnd('/');
+    }
+
+    static string JsonEscape(string value) {
+        if (value == null) return "";
+        var sb = new StringBuilder();
+        foreach (char ch in value) {
+            switch (ch) {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (ch < 0x20) sb.Append("\\u" + ((int)ch).ToString("x4"));
+                    else sb.Append(ch);
+                    break;
+            }
+        }
+        return sb.ToString();
     }
 
     // ---- footer: [JSON][32B HMAC][4B LE len][8B "SNTLCFG1"] --------------
@@ -61,7 +98,12 @@ static class SentinelSetup {
                     for (int i = 0; ok && i < calc.Length; i++) ok = calc[i] == sig[i];
                     if (!ok) return null; // tampered footer → pairing dialog
                 }
-                return Creds.Parse(Encoding.UTF8.GetString(jb));
+                var creds = Creds.Parse(Encoding.UTF8.GetString(jb));
+                if (creds == null) return null;
+                // Footer-supplied API URLs are untrusted input too. Never
+                // interpolate an arbitrary endpoint into the daemon script.
+                creds.ApiBase = ValidateApiBase(creds.ApiBase ?? "https://ebakasi.onrender.com");
+                return creds;
             }
         } catch { return null; }
     }
@@ -99,8 +141,11 @@ static class SentinelSetup {
                 f.AcceptButton = ok; f.CancelButton = cancel;
                 if (f.ShowDialog() != DialogResult.OK) return null;
                 try {
-                    var body = "{\"email\":\"" + email.Text.Trim() + "\",\"pairingCode\":\"" + code.Text.Trim() + "\"}";
-                    var req = (HttpWebRequest)WebRequest.Create(api.Text.Trim().TrimEnd('/') + "/api/v1/sentinel/auth/session");
+                    var apiBase = ValidateApiBase(api.Text);
+                    var body = "{\"email\":\"" + JsonEscape(email.Text.Trim()) + "\",\"pairingCode\":\"" + JsonEscape(code.Text.Trim()) + "\"}";
+                    var req = (HttpWebRequest)WebRequest.Create(apiBase + "/api/v1/sentinel/auth/session");
+                    req.Timeout = 15000;
+                    req.ReadWriteTimeout = 15000;
                     req.Method = "POST"; req.ContentType = "application/json";
                     req.Headers["X-App-ID"] = "studio";
                     var wb = Encoding.UTF8.GetBytes(body);
@@ -109,7 +154,7 @@ static class SentinelSetup {
                         var txt = new StreamReader(r.GetResponseStream()).ReadToEnd();
                         var c = new Creds {
                             Token = Creds.JStr(txt, "session") ?? Creds.JStr(txt, "token") ?? Creds.JStr(txt, "sentinel_session"),
-                            DeviceId = Creds.JStr(txt, "deviceId"), Email = email.Text.Trim(), ApiBase = api.Text.Trim()
+                            DeviceId = Creds.JStr(txt, "deviceId"), Email = email.Text.Trim(), ApiBase = apiBase
                         };
                         if (c.Token == null) { err.Text = "Enrollment failed — check code."; continue; }
                         return c;
@@ -137,8 +182,13 @@ static class SentinelSetup {
             WriteProtectedConfig(c);
             var taskCmd = "schtasks /Create /TN \"" + TaskName + "\" /TR \"powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \\\"" + InstallDir + "\\" + DaemonPs1 + "\\\"\" /SC ONLOGON /RL HIGHEST /F";
             var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c " + taskCmd) { CreateNoWindow = true, UseShellExecute = false };
-            var p = System.Diagnostics.Process.Start(psi); p.WaitForExit();
-            File.AppendAllText(log, "task create exit=" + p.ExitCode + "\n");
+            var p = System.Diagnostics.Process.Start(psi);
+            if (p == null) throw new InvalidOperationException("Could not start Task Scheduler registration.");
+            p.WaitForExit();
+            var taskExitCode = p.ExitCode;
+            p.Dispose();
+            File.AppendAllText(log, "task create exit=" + taskExitCode + "\n");
+            if (taskExitCode != 0) throw new InvalidOperationException("Task Scheduler registration failed with exit code " + taskExitCode + ".");
             try {
                 var startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "LE9 Sentinel Security.url");
                 var desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "LE9 Sentinel Security.url");

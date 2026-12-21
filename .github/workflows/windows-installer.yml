@@ -1,0 +1,30 @@
+name: Sentinel Windows installer build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sentinel-windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate whitespace
+        run: git diff --check
+      - name: Compile installer with .NET Framework compiler
+        shell: powershell
+        run: |
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) { throw "Framework C# compiler not found: $csc" }
+          & $csc /nologo /target:winexe /win32manifest:app.manifest /reference:System.Security.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /out:SentinelSecuritySetup.exe SentinelSetup.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
