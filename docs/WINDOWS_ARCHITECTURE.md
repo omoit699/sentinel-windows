@@ -1,43 +1,65 @@
 # LE9 Sentinel Security — Windows architecture
 
-- **Installer**: `SentinelSecuritySetup.exe` (single-file WinForms, csc.exe,
-  `requireAdministrator` manifest → real UAC prompt).
-- **Credential paths**: (a) HMAC-signed `SNTLCFG1` footer appended by the
-  backend per-download; (b) interactive 6-digit pairing dialog →
-  `POST /api/v1/sentinel/auth/session`. Footer failure → pairing fallback.
-- **Storage**: credentials DPAPI-encrypted (`ProtectedData`, LocalMachine
-  scope) in `config.dat` under `C:\Program Files\LE9 Sentinel Security\`;
-  daemon decrypts at startup. No plaintext `agt_`/`localToken` on disk.
+- **Installer**: `SentinelSecuritySetup.exe` (single-file WinForms, .NET
+  Framework compiler, `requireAdministrator` manifest → real UAC prompt).
+- **Credential paths**: (a) legacy `SNTLCFG1` footer prefill with mandatory
+  local confirmation; (b) interactive 6-digit pairing dialog →
+  `POST /api/v1/sentinel/auth/session`. Missing/invalid footer falls back to
+  pairing. The embedded HMAC key is extractable and is not a publisher trust
+  anchor or authenticity guarantee.
+- **API destination**: pairing and footer-provided API URLs are restricted to
+  the approved HTTPS Sentinel API hosts. Arbitrary hosts, ports, paths,
+  credentials, query strings and fragments are rejected before credentials
+  are submitted or daemon code is generated.
+- **Storage**: credentials DPAPI-encrypted with `DataProtectionScope.CurrentUser`
+  in `config.dat` under the install directory; daemon decrypts at startup.
+  This protects against other users and offline disk reads, not malware
+  executing as the same user or an administrator.
 - **Lifecycle**: Scheduled Task `LE9SentinelDaemon` at logon, highest
   privileges, hidden PowerShell running `daemon.ps1` (60s heartbeat loop,
-  `/adshield/intel` canonSig verify, last-good `intel.json`, spool).
+  signed-intel verification, last-good `intel.json`, spool). Installer
+  reports success only when Task Scheduler returns exit code 0.
 - **Uninstall**: `SentinelSecuritySetup.exe --uninstall` or Add/Remove
-  Programs (`HKLM\...\Uninstall\LE9SentinelSecurity`, Publisher "Ebakasi
-  Industrial Uganda") — ends/deletes task, strips `# BEGIN/END LE9 SENTINEL
-  ADSHIELD` hosts markers only, removes shortcuts + install dir, writes
-  `%ProgramData%\LE9 Sentinel\uninstall.log`.
-- **Signing**: UNSIGNED — SmartScreen warning expected. Authenticode cert
-  procurement is the documented blocker; footer scheme is unsigned-exe-only.
+  Programs (`HKLM\...\Uninstall\LE9SentinelSecurity`) — ends/deletes task,
+  strips `# BEGIN/END LE9 SENTINEL ADSHIELD` hosts markers only, removes
+  shortcuts + install dir, writes uninstall log.
+- **Signing**: UNSIGNED — SmartScreen warning expected. Authenticode
+  certificate and release signing remain blockers; do not claim publisher
+  verification.
 
-## Wave-124b trust model
+## Trust model and current restrictions
 
-- **Pairing-primary**: even with a valid footer, the installer shows a
-  user-visible "device ready — confirm" dialog; footer only pre-fills.
-  `--quiet` arg or footer `"autoProvision":true` bypasses for MDM/trusted
-  channels only.
-- **DPAPI CurrentUser scope**: `config.dat` is `ProtectedData` CurrentUser —
-  protects against other users and offline disk reads, NOT against code
-  running as the same user or an admin. Documented limitation.
-- **Uninstall**: `--uninstall`/`/uninstall` or Add/Remove Programs entry —
-  deletes task, both install + ProgramData dirs, hosts markers, shortcuts,
-  ARP key; logs to install.log.
+- **Footer confirmation**: every footer-prefilled install requires an
+  explicit local user confirmation. Neither `--quiet` nor
+  `autoProvision:true` bypasses it. Unattended MDM provisioning is disabled
+  until an asymmetric signature scheme is implemented with a private key
+  held only by the release service and a pinned public key in the installer.
+- **Footer HMAC**: detects accidental corruption but cannot authenticate the
+  publisher because its key is embedded in the executable. The footer is a
+  legacy prefill mechanism only.
+- **Pairing**: 6-digit code is submitted only to the approved HTTPS API hosts.
+  User-supplied API URLs are not trusted.
+- **DPAPI CurrentUser scope**: protects against other users and offline disk
+  reads, NOT against code running as the same user or an administrator.
+- **Task creation**: non-zero Task Scheduler exit code is an installation
+  failure; do not treat files written to disk as proof that the daemon was
+  successfully registered.
 
 ## Wave-125 (v0.1.2) — AdShield hosts enforcement
 
-The embedded `daemon.ps1` now performs real DNS enforcement: after each
-`canonSig`-verified intel sync it rewrites `%SystemRoot%\System32\drivers\etc\hosts`
-exclusively inside `# BEGIN LE9 SENTINEL ADSHIELD` / `# END LE9 SENTINEL
-ADSHIELD` markers (`0.0.0.0 <domain>`), preserves all user entries outside
-the markers, removes the block when the verified domain list is empty, and
-runs `ipconfig /flushdns`. Marker strings match `--uninstall` 1:1.
-`hosts-write-fail` is spooled; last-good `intel.json` is retained offline.
+The embedded `daemon.ps1` performs DNS enforcement after verified intel sync:
+it rewrites `%SystemRoot%\System32\drivers\etc\hosts` exclusively inside
+`# BEGIN LE9 SENTINEL ADSHIELD` / `# END LE9 SENTINEL ADSHIELD` markers
+(`0.0.0.0 <domain>`), preserves user entries outside the markers, removes
+the block when the verified domain list is empty, and runs
+`ipconfig /flushdns`. `hosts-write-fail` is spooled; last-good
+`intel.json` is retained offline.
+
+## Remaining release gates
+
+- Authenticode signing and publisher identity verification.
+- Physical Windows tests for UAC, scheduled-task creation/startup, DPAPI
+  decryption under the scheduled-task identity, upgrade and uninstall.
+- End-to-end test that the API response supplies a valid Ed25519 public key
+  and that the daemon rejects HMAC-only or invalid bundles as required by the
+  production signing policy.
