@@ -30,7 +30,7 @@ graph TD
     U["User / MDM"] -->|"download"| BE["Backend /agents/installer?os=windows"]
     BE -->|"PE + SNTLCFG1 footer"| EXE["SentinelSecuritySetup.exe"]
     EXE -->|"UAC requireAdministrator"| ELEV["Elevated Process"]
-    ELEV -->|"footer HMAC verify OR pairing dialog"| CREDS["Device Credentials"]
+    ELEV -->|"footer prefill + mandatory user confirmation OR pairing dialog"| CREDS["Device Credentials"]
     CREDS -->|"DPAPI CurrentUser"| VAULT["config.dat (protected)"]
     ELEV -->|"schtasks ONLOGON /RL HIGHEST"| TASK["LE9SentinelDaemon Task"]
     TASK --> DAEMON["daemon.ps1 heartbeat loop"]
@@ -52,7 +52,7 @@ sequenceDiagram
     participant API as Sentinel Backend
     U->>EXE: run (double-click / MDM)
     EXE->>EXE: UAC elevation
-    EXE->>EXE: verify SNTLCFG1 footer HMAC or show pairing dialog
+    EXE->>EXE: validate footer prefill and require local confirmation, or show pairing dialog
     EXE->>DP: ProtectedData.Protect(config) → config.dat
     EXE->>T: register LE9SentinelDaemon (ONLOGON, HIGHEST)
     T->>D: start daemon.ps1
@@ -157,6 +157,6 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 ## 9. Honest Status
 
 - ✅ Compiles clean (csc.exe, .NET 4.x, zero deps).
-- ✅ Footer HMAC + PE-preservation round-trip verified by backend Jest (real bytes).
+- ✅ Legacy footer parsing/PE-preservation round-trip has backend Jest coverage; embedded HMAC is only corruption detection, not publisher authentication.
 - ⚠️ **Unsigned** — SmartScreen warning; Authenticode cert procurement is the documented blocker. Do not claim publisher verification.
 - ⚠️ Interactive install/UAC/service lifecycle verified by code review + compile only — physical acceptance pending.
