@@ -1,21 +1,27 @@
-# SentinelSecuritySetup.exe credential footer (v0.1.1+)
+# SentinelSecuritySetup.exe credential footer (legacy compatibility format)
 
-Layout appended AFTER the PE image (exe must stay unsigned):
+Layout appended after the PE image:
 
-```
+\`\`\`
 [credential JSON UTF-8][32B HMAC-SHA256][uint32-LE jsonLen][8B "SNTLCFG1"]
-```
+\`\`\`
 
-- JSON: `{deviceId, token, localToken, apiBase, intelKey}`
-- HMAC: `HMAC-SHA256(key, jsonBytes)` — key = `SENTINEL_SETUP_HMAC_KEY` env
-  on the backend, embedded constant `le9-setup-footer-hmac-v1` in the exe.
-  Integrity-grade obfuscation ONLY — not secrecy. The pairing-code dialog is
-  the authenticated primary path; invalid/missing signature → pairing form.
-- `jsonLen`: little-endian uint32 length of the JSON bytes
-- magic: ASCII `SNTLCFG1` exactly 8 bytes (no pad)
+- JSON: \`{deviceId, token, localToken, apiBase, intelKey}\`
+- HMAC: HMAC-SHA256 over JSON bytes. The verification key is embedded in the
+  installer, so it is extractable and **must not be treated as a publisher
+  signature, secret, or authenticity boundary**.
+- The reader validates the trailer for corruption and pre-fills enrollment
+  data, but the installer now always requires an explicit local confirmation.
+  Neither \`--quiet\` nor \`autoProvision:true\` can bypass that confirmation.
+- Do not use this footer for unattended MDM deployment. That requires a
+  separately designed asymmetric signature whose private key is held only by
+  the release service and whose public key is pinned in the installer.
+- Missing, invalid or tampered footer falls back to the interactive pairing
+  flow.
+- The API base entered in the pairing dialog is restricted to the official
+  HTTPS Sentinel hosts.
 
-Reader walks back 12 bytes: `[4B len][8B magic]`, validates magic, reads
-32-byte signature, reads `len` JSON bytes, verifies HMAC before parsing.
-Credentials on disk are DPAPI `LocalMachine`-protected (`config.dat`),
-never plaintext. Signing the exe later invalidates footer trust anyway —
-move credentials to a resource section or post-sign step.
+The footer format is retained for backward compatibility only. Credentials
+stored on disk use DPAPI \`CurrentUser\` protection. This protects against
+other local users and offline disk reads, not malware executing as the same
+user or an administrator.
