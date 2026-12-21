@@ -60,6 +60,7 @@ the block when the verified domain list is empty, and runs
 - Authenticode signing and publisher identity verification.
 - Physical Windows tests for UAC, scheduled-task creation/startup, DPAPI
   decryption under the scheduled-task identity, upgrade and uninstall.
-- End-to-end test that the API response supplies a valid Ed25519 public key
-  and that the daemon rejects HMAC-only or invalid bundles as required by the
-  production signing policy.
+- The current daemon still retains a legacy HMAC fallback when Ed25519
+  verification is unavailable. Implement and test an Ed25519-only production
+  policy, confirm the API reliably provisions the pinned public key, and
+  reject HMAC-only or invalid bundles before claiming strong intel authenticity.
