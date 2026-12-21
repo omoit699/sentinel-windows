@@ -47,7 +47,9 @@ static class SentinelSetup {
     static string ValidateApiBase(string raw) {
         Uri uri;
         if (!Uri.TryCreate((raw ?? "").Trim(), UriKind.Absolute, out uri) ||
-            uri.Scheme != Uri.UriSchemeHttps || !String.IsNullOrEmpty(uri.UserInfo) ||
+            uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort ||
+            !String.IsNullOrEmpty(uri.UserInfo) || !String.IsNullOrEmpty(uri.Query) ||
+            !String.IsNullOrEmpty(uri.Fragment) ||
             (uri.AbsolutePath != "/" && uri.AbsolutePath != "") ||
             (uri.Host != "ebakasi.onrender.com" && uri.Host != "api.ebakasi.app")) {
             throw new InvalidOperationException("Use the official HTTPS Sentinel API address.");
@@ -96,7 +98,12 @@ static class SentinelSetup {
                     for (int i = 0; ok && i < calc.Length; i++) ok = calc[i] == sig[i];
                     if (!ok) return null; // tampered footer → pairing dialog
                 }
-                return Creds.Parse(Encoding.UTF8.GetString(jb));
+                var creds = Creds.Parse(Encoding.UTF8.GetString(jb));
+                if (creds == null) return null;
+                // Footer-supplied API URLs are untrusted input too. Never
+                // interpolate an arbitrary endpoint into the daemon script.
+                creds.ApiBase = ValidateApiBase(creds.ApiBase ?? "https://ebakasi.onrender.com");
+                return creds;
             }
         } catch { return null; }
     }
